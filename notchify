@@ -1,0 +1,90 @@
+#!/bin/zsh
+# Add a black notch-height bar and rounded black corners to the wallpaper of
+# every desktop (Space) on the notched display.
+# Usage: notchify [radius_pt]
+#   radius_pt  corner radius in points (default: 10)
+set -euo pipefail
+zmodload zsh/mathfunc
+
+OUT_DIR="$HOME/Pictures/Desktop Pictures/notched"
+STORE="$HOME/Library/Application Support/com.apple.wallpaper/Store/Index.plist"
+RADIUS_PT="${1:-10}"
+
+# Screen pixel size, scale, and notch (safe area) height of the notched screen.
+read -r W H SCALE TOP <<<"$(swift - <<'EOF'
+import AppKit
+let s = NSScreen.screens.first(where: { $0.safeAreaInsets.top > 0 }) ?? NSScreen.main!
+let k = s.backingScaleFactor
+print(Int(s.frame.width * k), Int(s.frame.height * k), k, s.safeAreaInsets.top)
+EOF
+)"
+BAR=$(( int(TOP * SCALE) ))
+R=$(( int(RADIUS_PT * SCALE) ))
+(( BAR > 0 )) || { echo "No notch detected on this screen." >&2; exit 1; }
+mkdir -p "$OUT_DIR"
+
+# Renders one image; prints the output path.
+notch() {
+  local src="$1"
+  # A notched file maps back to its original, so effects never stack.
+  if [[ "$src" == "$OUT_DIR/"* ]]; then
+    src="$(dirname "$OUT_DIR")/$(basename "$src" | sed -E 's/^notched_//; s/\.png$//')"
+  fi
+  [[ -f "$src" ]] || { echo "Source not found: $src" >&2; return 1; }
+  local out="$OUT_DIR/notched_$(basename "$src").png"
+  # Fill the screen, then mask: visible area is a rounded rect from the bottom
+  # of the bar to the bottom of the screen; everything else pure black.
+  magick "$src" -resize "${W}x${H}^" -gravity center -extent "${W}x${H}" \
+    \( -size "${W}x${H}" xc:black -fill white \
+       -draw "roundrectangle 0,$BAR $((W-1)),$((H-1)) $R,$R" \) \
+    -alpha off -compose multiply -composite "$out"
+  echo "$out"
+}
+
+# List "space_uuid<TAB>display_id<TAB>image_path" for every Space on the main
+# display, read from the Spaces config and the wallpaper store.
+spaces="$(python3 - "$STORE" <<'EOF'
+import plistlib, subprocess, sys, urllib.parse
+store = plistlib.load(open(sys.argv[1], 'rb'))
+sp = plistlib.loads(subprocess.run(['defaults', 'export', 'com.apple.spaces', '-'],
+                                   capture_output=True, check=True).stdout)
+mon = next(m for m in sp['SpacesDisplayConfiguration']['Management Data']['Monitors']
+           if m.get('Display Identifier') == 'Main')
+for s in mon['Spaces']:
+    entry = store['Spaces'].get(s['uuid'], {})
+    for disp, d in entry.get('Displays', {}).items():
+        cfg = plistlib.loads(d['Desktop']['Content']['Choices'][0]['Configuration'])
+        if cfg.get('type') == 'imageFile':
+            path = urllib.parse.unquote(urllib.parse.urlparse(cfg['url']['relative']).path)
+            print(s['uuid'], disp, path, sep='\t')
+EOF
+)"
+[[ -n "$spaces" ]] || { echo "No image wallpapers found for this display's Spaces." >&2; exit 1; }
+
+# Render each distinct wallpaper once, building "space<TAB>display<TAB>new_path".
+typeset -A rendered
+plan=""
+while IFS=$'\t' read -r space disp img; do
+  [[ -n "${rendered[$img]:-}" ]] || rendered[$img]="$(notch "$img")"
+  plan+="$space"$'\t'"$disp"$'\t'"${rendered[$img]}"$'\n'
+  echo "Desktop ${space[1,8]}: $(basename "$img") -> $(basename "${rendered[$img]}")"
+done <<<"$spaces"
+
+# Point each Space at its notched image, then restart the wallpaper agent.
+cp "$STORE" "$STORE.bak"
+python3 -c '
+import plistlib, sys, urllib.parse, pathlib
+store_path = sys.argv[1]
+store = plistlib.load(open(store_path, "rb"))
+for line in sys.stdin.read().splitlines():
+    if not line: continue
+    space, disp, new = line.split("\t")
+    choice = store["Spaces"][space]["Displays"][disp]["Desktop"]["Content"]["Choices"][0]
+    cfg = plistlib.loads(choice["Configuration"])
+    cfg["url"]["relative"] = pathlib.Path(new).as_uri()
+    choice["Configuration"] = plistlib.dumps(cfg, fmt=plistlib.FMT_BINARY)
+plistlib.dump(store, open(store_path, "wb"), fmt=plistlib.FMT_BINARY)
+' "$STORE" <<<"$plan"
+killall WallpaperAgent 2>/dev/null || true
+
+echo "Done (${W}x${H}, bar ${BAR}px, radius ${R}px). Backup: $STORE.bak"
